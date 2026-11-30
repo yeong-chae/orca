@@ -57,6 +57,10 @@ export class SshConnectionReconnector {
     this.reconnectTimer = null
   }
 
+  hasPendingTimer(): boolean {
+    return this.reconnectTimer !== null
+  }
+
   resetLadder(): void {
     this.reconnectLadder.reset()
   }

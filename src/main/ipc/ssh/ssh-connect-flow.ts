@@ -34,6 +34,7 @@ import {
 import { connectionManager } from './ssh-ipc-context'
 import { abandonDecisionTransport } from './ssh-session-teardown'
 import { awaitTargetLifecycle } from './ssh-target-lifecycle-queue'
+import { noteSshConnectFlowStage, watchSshConnectFlowStall } from './ssh-connect-flow-stall-trace'
 import { startLegacyRelayBridge } from '../../ssh/legacy-relay/bridge/legacy-relay-bridge-registry'
 import {
   getSshHostServerStatus,
@@ -96,7 +97,7 @@ async function admitConnect(
 ): Promise<SshConnectionState> {
   // Fence requests that entered before disconnect/reset but resume after its cleanup.
   const admissionAuthority = getSshProviderAuthority(targetId)
-  await awaitTargetLifecycle(targetId)
+  await watchSshConnectFlowStall(targetId, 'lifecycle-wait', awaitTargetLifecycle(targetId))
 
   // Coalesce concurrent connects to avoid leaking the first session.
   const existing = connectInFlight.get(targetId)
@@ -147,6 +148,7 @@ async function admitConnect(
   }
   registered = attempt
   connectInFlight.set(targetId, attempt)
+  watchSshConnectFlowStall(targetId, 'connect', promise)
   try {
     return await promise
   } finally {
@@ -183,6 +185,7 @@ async function doConnect(
   if (!target) {
     throw new Error(`SSH target "${targetId}" not found`)
   }
+  noteSshConnectFlowStage(targetId, 'removal-hold-check')
   // Read after the lifecycle wait: a Stop or Forget this connect queued behind wrote the hold.
   if (automatic && (await isManagedServerRemovalHeld(target))) {
     throw createSshUserDisconnectedError(target.label)
@@ -191,6 +194,7 @@ async function doConnect(
   // A quiet retry rotates only once its move succeeds; a refusal must not cancel provider requests.
   let authority = quiet ? getSshProviderAuthority(targetId) : rotateSshProviderAuthority(targetId)
   if (replacePendingTransport) {
+    noteSshConnectFlowStage(targetId, 'replace-transport')
     await connectionManager!.disconnect(targetId)
     if (!isCurrentConnectAttempt(targetId, authority)) {
       throw createCancelledConnectAttemptError()
@@ -199,6 +203,7 @@ async function doConnect(
 
   // Attribute decision-created transports so cancellation closes only those not adopted by a newer owner.
   const owner = Symbol(targetId)
+  noteSshConnectFlowStage(targetId, 'decide-host-server')
   // Deploy/conversion require teardown first; rotated authority still lets concurrent connects join.
   const server = await runAttributedToSshOwner(owner, () => decideHostServer(target)).catch(
     async (error: unknown): Promise<HostServerOnConnectResult> => {
@@ -234,6 +239,7 @@ async function doConnect(
       recheckWhenManagedFenceClears(target, server.environmentId)
     }
     // COMPAT(legacy-relay-bridge): panes an older relay still runs are known before the host is.
+    noteSshConnectFlowStage(targetId, 'legacy-relay-bridge')
     await startLegacyRelayBridge(targetId)
     // A disconnect or shutdown during the bridge wait already published; "connected" would be stale.
     assertSshConnectsNotFenced()
@@ -263,6 +269,7 @@ async function doConnect(
   }
   if (server.bridged) {
     // COMPAT(legacy-relay-bridge): the move waits for relay terminals the bridge keeps serving.
+    noteSshConnectFlowStage(targetId, 'legacy-relay-bridge')
     await startLegacyRelayBridge(targetId)
     assertSshConnectsNotFenced()
     if (!isCurrentConnectAttempt(targetId, authority)) {

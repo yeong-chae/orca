@@ -84,6 +84,7 @@ import {
   type HostKeyTrustSources
 } from '../host-keys/ssh2-host-key-verification'
 import { runSsh2Handshake } from '../authentication/ssh2-handshake'
+import { traceSshConnectStall, type SshConnectStage } from './ssh-connect-stall-trace'
 import {
   recoverFailedSsh2Attempt,
   type Ssh2CredentialFallbackHost
@@ -132,6 +133,12 @@ export class SshConnection {
   private keyboardInteractivePasswordState = { passwordAutoAnswered: false }
   private hostKeyFingerprint: string | undefined
   private connectGeneration = 0
+  /** Diagnostics only: the step the newest attempt last entered, and how many attempts are still awaited. */
+  private connectStage: { stage: SshConnectStage; generation: number } = {
+    stage: 'idle',
+    generation: 0
+  }
+  private attemptsInFlight = 0
 
   constructor(
     target: SshTarget,
@@ -446,6 +453,19 @@ export class SshConnection {
   }
 
   private async attemptConnect(connectGeneration = ++this.connectGeneration): Promise<void> {
+    this.attemptsInFlight += 1
+    try {
+      await this.runConnectAttempt(connectGeneration)
+    } finally {
+      this.attemptsInFlight -= 1
+    }
+  }
+
+  private enterConnectStage(stage: SshConnectStage, connectGeneration: number): void {
+    this.connectStage = { stage, generation: connectGeneration }
+  }
+
+  private async runConnectAttempt(connectGeneration: number): Promise<void> {
     this.credentialAbortController.abort()
     this.credentialAbortController = new AbortController()
     this.setState('connecting')
@@ -453,11 +473,13 @@ export class SshConnection {
     this.keyboardInteractiveCancelled = false
     this.keyboardInteractivePasswordState = { passwordAutoAnswered: false }
 
+    this.enterConnectStage('ssh-config', connectGeneration)
     const resolved = await resolveWithSshG(this.target.configHost || this.target.label).catch(
       () => null
     )
     this.hostKeyResolvedConfig = resolved
     const usesConfiguredSystemTransport = shouldUseSystemSshTransport(this.target, resolved)
+    this.enterConnectStage('transport-select', connectGeneration)
     const requiresSecurityKeyTransport = usesConfiguredSystemTransport
       ? false
       : await requiresSystemSshForSecurityKey(this.target, resolved)
@@ -465,6 +487,7 @@ export class SshConnection {
       throw createCancelledConnectAttemptError()
     }
     if (usesConfiguredSystemTransport || requiresSecurityKeyTransport) {
+      this.enterConnectStage('system-ssh-probe', connectGeneration)
       await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved)
       return
     }
@@ -475,6 +498,7 @@ export class SshConnection {
         : this.target.gssapiAuthentication === true
     ) {
       try {
+        this.enterConnectStage('system-ssh-probe', connectGeneration)
         await this.doSystemSshProbeWithControlMasterRetry(connectGeneration, resolved, true)
         return
       } catch (probeErr) {
@@ -507,6 +531,7 @@ export class SshConnection {
     try {
       await this.doSsh2Connect(config, connectGeneration)
     } catch (err) {
+      this.enterConnectStage('credential-fallback', connectGeneration)
       await recoverFailedSsh2Attempt(
         err,
         { config, resolved, effectiveProxy, skippedIdentityFiles },
@@ -761,6 +786,7 @@ export class SshConnection {
   private async doSsh2Connect(config: ConnectConfig, connectGeneration: number): Promise<void> {
     const hostKeyResolved = this.hostKeyResolvedConfig
     const isCurrentAttempt = (): boolean => this.isCurrentConnectAttempt(connectGeneration)
+    this.enterConnectStage('host-key-sources', connectGeneration)
     const verdict = await installSsh2HostKeyVerification(config, {
       target: this.target,
       hostKeyResolved,
@@ -774,6 +800,7 @@ export class SshConnection {
     if (verdict.pinnedByOrcaStore && isCurrentAttempt()) {
       this.orcaStorePinnedGeneration = connectGeneration
     }
+    this.enterConnectStage('ssh2-handshake', connectGeneration)
     return runSsh2Handshake(config, {
       label: this.target.label,
       pendingClients: this.pendingSsh2Clients,
@@ -918,5 +945,24 @@ export class SshConnection {
       supportsFolderDownload: status === 'connected' && !this.useSystemSshTransport
     }
     this.callbacks.onStateChange(this.target.id, { ...this.state })
+    if (status === 'connecting') {
+      this.traceIfStuckConnecting(this.state)
+    }
+  }
+
+  /** Logs once if this 'connecting' is still the published state later; a hung step never ends its own span. */
+  private traceIfStuckConnecting(connecting: SshConnectionState): void {
+    traceSshConnectStall(
+      'ssh.connection.stuck-connecting',
+      () => !this.disposed && this.state === connecting,
+      () => ({
+        targetId: this.target.id,
+        stage: this.connectStage.stage,
+        stageIsNewestAttempt: this.connectStage.generation === this.connectGeneration,
+        attemptsInFlight: this.attemptsInFlight,
+        openCredentialPrompts: this.openCredentialPrompts,
+        reconnectTimerPending: this.reconnector.hasPendingTimer()
+      })
+    )
   }
 }
